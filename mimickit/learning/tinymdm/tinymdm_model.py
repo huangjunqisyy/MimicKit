@@ -10,6 +10,7 @@ from learning.tinymdm.arch import TinyStableMotionDiTModel, CondTinyStableMotion
 from learning.tinymdm.EMA import EMA
 from learning.tinymdm.cfg_model import ClassifierFreeSampleModel
 from learning.normalizer import Normalizer
+import util.numeric_guard as numeric_guard
 
 class TinyMDMModel(KinematicBaseModel):
     def __init__(self, config):
@@ -259,10 +260,40 @@ class TinyMDMModel(KinematicBaseModel):
                     timestep=temp_t,
                     **kwargs,
                 )
+            if (not torch.isfinite(_pred).all()):
+                bad_rows = numeric_guard.nonfinite_row_indices(_pred)
+                raise ValueError(
+                    "tinymdm/pred_t{} contains non-finite values: {}, norm_x_obs={}, noised_x_obs={}".format(
+                        t_value,
+                        numeric_guard.format_row_stats(_pred, bad_rows),
+                        numeric_guard.format_row_stats(norm_x_obs, bad_rows),
+                        numeric_guard.format_row_stats(noised_x_obs, bad_rows),
+                    )
+                )
             re = self.ddim_scheduler.step(_pred, t_value, _x_t)
             _x_t, x_0_pred = re.prev_sample, re.pred_original_sample
+            if (not torch.isfinite(x_0_pred).all()):
+                bad_rows = numeric_guard.nonfinite_row_indices(x_0_pred)
+                raise ValueError(
+                    "tinymdm/x0_pred_t{} contains non-finite values: {}, pred={}, norm_x_obs={}".format(
+                        t_value,
+                        numeric_guard.format_row_stats(x_0_pred, bad_rows),
+                        numeric_guard.format_row_stats(_pred, bad_rows),
+                        numeric_guard.format_row_stats(norm_x_obs, bad_rows),
+                    )
+                )
                 
             eps_pred = self._get_epsilon(t=t, x_noised=noised_x_obs, pred_x_start=x_0_pred)
+            if (not torch.isfinite(eps_pred).all()):
+                bad_rows = numeric_guard.nonfinite_row_indices(eps_pred)
+                raise ValueError(
+                    "tinymdm/eps_pred_t{} contains non-finite values: {}, x0_pred={}, noised_x_obs={}".format(
+                        t_value,
+                        numeric_guard.format_row_stats(eps_pred, bad_rows),
+                        numeric_guard.format_row_stats(x_0_pred, bad_rows),
+                        numeric_guard.format_row_stats(noised_x_obs, bad_rows),
+                    )
+                )
             pred_err = eps_pred - current_noise
 
             mean_squared_error = torch.mean((pred_err) ** 2, dim=list(range(1, noised_x_obs.dim())))

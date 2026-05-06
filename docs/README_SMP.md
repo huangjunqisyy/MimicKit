@@ -14,6 +14,8 @@ python mimickit/run.py --mode train --num_envs 4096 --engine_config data/engines
 
 The default agent config [`data/agents/smp_task_humanoid_agent.yaml`](../data/agents/smp_task_humanoid_agent.yaml) enables Generative State Initialization with `enable_gsi: True`. **No motion data is used during policy training.**
 
+For a code-level explanation of how the `smp_velocity_g1` training metrics are computed and how to interpret them, see [`SMP_Velocity_G1_Metrics_Guide.md`](./SMP_Velocity_G1_Metrics_Guide.md).
+
 To test a trained model, run:
 
 ```

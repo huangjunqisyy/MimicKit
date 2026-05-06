@@ -1,0 +1,8 @@
+--mode test
+--num_envs 8
+--visualize true
+
+--engine_config data/engines/isaac_lab_engine.yaml
+--env_config data/envs/view_motion_humanoid_locomotion_env.yaml
+
+--out_dir output/

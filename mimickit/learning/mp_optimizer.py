@@ -1,6 +1,7 @@
 import torch
 
 import util.mp_util as mp_util
+import util.numeric_guard as numeric_guard
 
 class MPOptimizer():
     CHECK_SYNC_STEPS = 1000
@@ -18,8 +19,14 @@ class MPOptimizer():
         return
     
     def step(self, loss):
+        numeric_guard.assert_finite_tensor("optimizer/loss", loss.reshape(1))
+
         self._optimizer.zero_grad()
         loss.backward()
+
+        for i, param in enumerate(self._param_list):
+            if (param.grad is not None):
+                numeric_guard.assert_finite_tensor("optimizer/grad_{}".format(i), param.grad)
         
         if (mp_util.enable_mp()):
             self._aggregate_mp_grads()

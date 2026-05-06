@@ -7,6 +7,7 @@ import learning.mp_optimizer as mp_optimizer
 import learning.ppo_model as ppo_model
 import learning.rl_util as rl_util
 import util.mp_util as mp_util
+import util.numeric_guard as numeric_guard
 import util.torch_util as torch_util
 
 class PPOAgent(base_agent.BaseAgent):
@@ -114,11 +115,13 @@ class PPOAgent(base_agent.BaseAgent):
         r = self._exp_buffer.get_data("reward")
         done = self._exp_buffer.get_data("done")
         rand_action_mask = self._exp_buffer.get_data("rand_action_mask")
+        numeric_guard.assert_finite_tensor("train/reward", r)
         
         norm_next_obs = self._obs_norm.normalize(next_obs)
         next_critic_inputs = {"obs": norm_next_obs}
         next_vals = torch_util.eval_minibatch(self._model.eval_critic, next_critic_inputs, self._critic_eval_batch_size)
         next_vals = next_vals.squeeze(-1).detach()
+        numeric_guard.assert_finite_tensor("train/next_vals", next_vals)
 
         succ_val = self._compute_succ_val()
         succ_mask = (done == base_env.DoneFlags.SUCC.value)
@@ -129,12 +132,15 @@ class PPOAgent(base_agent.BaseAgent):
         next_vals[fail_mask] = fail_val
 
         new_vals = rl_util.compute_td_lambda_return(r, next_vals, done, self._discount, self._td_lambda)
+        numeric_guard.assert_finite_tensor("train/tar_val", new_vals)
 
         norm_obs = self._obs_norm.normalize(obs)
         critic_inputs = {"obs": norm_obs}
         vals = torch_util.eval_minibatch(self._model.eval_critic, critic_inputs, self._critic_eval_batch_size)
         vals = vals.squeeze(-1).detach()
+        numeric_guard.assert_finite_tensor("train/critic_vals", vals)
         adv = new_vals - vals
+        numeric_guard.assert_finite_tensor("train/adv", adv)
         
         rand_action_mask = (rand_action_mask == 1.0).flatten()
         adv_flat = adv.flatten()
@@ -142,6 +148,7 @@ class PPOAgent(base_agent.BaseAgent):
         adv_mean, adv_std = mp_util.calc_mean_std(rand_action_adv)
         norm_adv = (adv - adv_mean) / torch.clamp_min(adv_std, 1e-5)
         norm_adv = torch.clamp(norm_adv, -self._norm_adv_clip, self._norm_adv_clip)
+        numeric_guard.assert_finite_tensor("train/norm_adv", norm_adv)
         
         self._exp_buffer.set_data("tar_val", new_vals)
         self._exp_buffer.set_data("adv", norm_adv)
@@ -214,9 +221,11 @@ class PPOAgent(base_agent.BaseAgent):
         tar_val = batch["tar_val"]
         pred = self._model.eval_critic(norm_obs)
         pred = pred.squeeze(-1)
+        numeric_guard.assert_finite_tensor("critic/pred", pred)
 
         diff = tar_val - pred
         loss = torch.mean(torch.square(diff))
+        numeric_guard.assert_finite_tensor("critic/loss", loss.reshape(1))
 
         info = {
             "critic_loss": loss
@@ -236,15 +245,20 @@ class PPOAgent(base_agent.BaseAgent):
         norm_a = norm_a[rand_action_mask]
         old_a_logp = old_a_logp[rand_action_mask]
         adv = adv[rand_action_mask]
+        numeric_guard.assert_finite_tensor("actor/adv", adv)
 
         a_dist = self._model.eval_actor(norm_obs)
         a_logp = a_dist.log_prob(norm_a)
+        log_ratio = a_logp - old_a_logp
+        numeric_guard.assert_finite_tensor("actor/log_ratio", log_ratio)
 
-        a_ratio = torch.exp(a_logp - old_a_logp)
+        a_ratio = torch.exp(log_ratio)
+        numeric_guard.assert_finite_tensor("actor/ratio", a_ratio)
         actor_loss0 = adv * a_ratio
         actor_loss1 = adv * torch.clamp(a_ratio, 1.0 - self._ppo_clip_ratio, 1.0 + self._ppo_clip_ratio)
         actor_loss = torch.minimum(actor_loss0, actor_loss1)
         actor_loss = -torch.mean(actor_loss)
+        numeric_guard.assert_finite_tensor("actor/loss", actor_loss.reshape(1))
         
         clip_frac = (torch.abs(a_ratio - 1.0) > self._ppo_clip_ratio).type(torch.float)
         clip_frac = torch.mean(clip_frac)

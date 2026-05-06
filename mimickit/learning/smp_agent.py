@@ -6,6 +6,7 @@ import yaml
 import learning.smp_model as smp_model
 import learning.diff_normalizer as diff_normalizer
 import learning.ppo_agent as ppo_agent
+import util.numeric_guard as numeric_guard
 
 from learning.tinymdm.tinymdm_model import TinyMDMModel
 
@@ -162,16 +163,20 @@ class SMPAgent(ppo_agent.PPOAgent):
     def _compute_rewards(self):
         task_r = self._exp_buffer.get_data_flat("reward")
         disc_obs = self._exp_buffer.get_data_flat("disc_obs")
+        numeric_guard.assert_finite_tensor("smp/task_reward", task_r)
+        numeric_guard.assert_finite_tensor("smp/disc_obs", disc_obs)
 
         batch_size = disc_obs.shape[0]
         disc_obs_reshaped = disc_obs.reshape(batch_size, self._env._num_disc_obs_steps, -1)
         norm_disc_obs = self._prior_model.normalize(disc_obs_reshaped)
         norm_disc_obs_flat = norm_disc_obs.reshape(batch_size, -1)
+        numeric_guard.assert_finite_tensor("smp/norm_disc_obs", norm_disc_obs_flat)
         smp_r, sds_info = self._calc_smp_rewards(norm_disc_obs_flat)
         
         smp_reward_std, smp_reward_mean = torch.std_mean(smp_r)
 
         r = self._task_reward_weight * task_r + self._smp_reward_weight * smp_r
+        numeric_guard.assert_finite_tensor("smp/combined_reward", r)
         self._exp_buffer.set_data_flat("reward", r)
 
         info = {
@@ -194,15 +199,37 @@ class SMPAgent(ppo_agent.PPOAgent):
                     norm_x_obs=norm_disc_obs[i:i+self._smp_eval_batch_size],
                     t_lst=self._diffusion_steps,
                 )
+                if (not torch.isfinite(sds_losses).all()):
+                    bad_rows = numeric_guard.nonfinite_row_indices(sds_losses)
+                    global_rows = i + bad_rows
+                    num_envs = self.get_num_envs()
+                    env_ids = torch.remainder(global_rows, num_envs)
+                    step_ids = torch.div(global_rows, num_envs, rounding_mode="floor")
+                    row_stats = numeric_guard.format_row_stats(sds_losses, bad_rows)
+                    obs_stats = numeric_guard.format_row_stats(norm_disc_obs[i:i+self._smp_eval_batch_size], bad_rows)
+
+                    raise ValueError(
+                        "smp/sds_losses contains non-finite values: chunk_start={}, "
+                        "env_ids={}, rollout_steps={}, {}, norm_disc_obs={}".format(
+                            i,
+                            env_ids[:4].tolist(),
+                            step_ids[:4].tolist(),
+                            row_stats,
+                            obs_stats,
+                        )
+                    )
 
                 if (self._need_sds_normalizer_update()):
                     self._sds_normalizer.record(sds_losses) # shape: (#timesteps)
 
                 sds_losses_norm = self._sds_normalizer.normalize(sds_losses) # (mini_bsz, #timesteps)
                 mean_sds_loss_norm = torch.mean(sds_losses_norm, dim=-1)  # (mini_bsz)
+                numeric_guard.assert_finite_tensor("smp/sds_losses_norm", sds_losses_norm)
+                numeric_guard.assert_finite_tensor("smp/mean_sds_loss_norm", mean_sds_loss_norm)
 
                 smp_r = torch.exp(-mean_sds_loss_norm * self._sds_loss_scale)
                 smp_r = smp_r * self._smp_reward_scale
+                numeric_guard.assert_finite_tensor("smp/reward", smp_r)
 
                 mean_sds_loss = torch.mean(sds_losses, dim=-1)
                 mean_sds_loss_list.append(mean_sds_loss)
@@ -250,8 +277,11 @@ class SMPAgent(ppo_agent.PPOAgent):
                 num_inference_steps=self._gsi_inference_steps,
             )
             norm_samples = norm_samples.reshape(curr_batch_size, num_steps, -1)
+            numeric_guard.assert_finite_tensor("gsi/norm_samples", norm_samples)
             curr_samples = self._prior_model.unnormalize(norm_samples)
+            numeric_guard.assert_finite_tensor("gsi/samples", curr_samples)
             gsi_samples.append(curr_samples)
 
         gsi_samples = torch.cat(gsi_samples, dim=0)
+        numeric_guard.assert_finite_tensor("gsi/all_samples", gsi_samples)
         return gsi_samples
