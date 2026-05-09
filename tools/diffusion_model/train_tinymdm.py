@@ -30,14 +30,21 @@ def build_logger(log_file):
     return log
 
 @torch.no_grad()
-def generate(model, dataset, obs_space, config, out_motion_dir, enable_ema=False, num_samples=16):
+def generate(model, dataset, obs_space, config, out_motion_dir, enable_ema=False,
+             num_samples=16, class_labels=None):
     fps = dataset.control_freq
     num_frames = obs_space.shape[-1] // config["input_channel"]
 
+    kwargs = {}
+    if class_labels is not None:
+        kwargs["class_labels"] = class_labels
+
     if enable_ema:
-        gen_samples = model.sample_ema(shape=obs_space.shape, batch_size=num_samples, device=config['device'])
+        gen_samples = model.sample_ema(shape=obs_space.shape, batch_size=num_samples,
+                                       device=config['device'], **kwargs)
     else:
-        gen_samples = model.sample(shape=obs_space.shape, batch_size=num_samples, device=config['device'])
+        gen_samples = model.sample(shape=obs_space.shape, batch_size=num_samples,
+                                   device=config['device'], **kwargs)
 
     gen_samples = model.unnormalize(gen_samples.reshape([num_samples, num_frames, -1]))
 
@@ -120,6 +127,8 @@ def train(cfg_path, out_dir=None):
     dataset_env = MotionPriorData(config)
     obs_space = dataset_env.get_obs_space()
     num_obs_steps = env_config["num_disc_obs_steps"]
+
+    has_class_labels = dataset_env._motion_class_labels is not None
     
     config["input_dim"] = obs_space.shape[-1]
     config["input_channel"] = int(config["input_dim"] / num_obs_steps)
@@ -140,11 +149,15 @@ def train(cfg_path, out_dir=None):
     loss_sum = 0
 
     while curr_iters < num_iters:
-        samples = dataset_env.fetch_obs_demo(batch_size).clone().detach()
-        samples = samples.to(config['device'])
+        if has_class_labels:
+            samples, class_labels = dataset_env.fetch_obs_demo(batch_size, return_class=True)
+            class_labels = class_labels.to(config['device'])
+        else:
+            samples = dataset_env.fetch_obs_demo(batch_size)
+        samples = samples.clone().detach().to(config['device'])
         samples = model.normalize(samples.reshape(batch_size, -1, config["input_channel"])).reshape(batch_size, -1)
 
-        loss = model(samples)
+        loss = model(samples, class_labels=class_labels if has_class_labels else None)
         loss_sum += loss.item()
 
         optimizer.zero_grad()
@@ -157,8 +170,15 @@ def train(cfg_path, out_dir=None):
 
         if (curr_iters % output_iter == 0 and curr_iters != 0) or (curr_iters == num_iters - 1):
             model.eval()
+            if has_class_labels:
+                gen_labels = torch.cat([
+                    torch.zeros(8, dtype=torch.long, device=config['device']),
+                    torch.ones(8, dtype=torch.long, device=config['device']),
+                ], dim=0)
+            else:
+                gen_labels = None
             generate(model, dataset_env, obs_space, config, out_motion_dir=out_motion_dir,
-                    enable_ema=model.model_ema, num_samples=16)
+                    enable_ema=model.model_ema, num_samples=16, class_labels=gen_labels)
             torch.save(model.state_dict(), out_model_file)
             model.train()
 

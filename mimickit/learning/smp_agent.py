@@ -40,6 +40,9 @@ class SMPAgent(ppo_agent.PPOAgent):
         
         self._task_reward_weight = config["task_reward_weight"]
         self._smp_reward_weight = config["smp_reward_weight"]
+
+        self._use_cond_dit = config.get("use_cond_dit", False)
+        self._tar_speed_walk_threshold = config.get("tar_speed_walk_threshold", 1.5)
         return
 
     def _build_model(self, config):
@@ -80,7 +83,12 @@ class SMPAgent(ppo_agent.PPOAgent):
 
         for p in self._prior_model.parameters():
             p.requires_grad = False
-        
+
+        if self._use_cond_dit:
+            prior_arch = config.get("arch_name", "DiT")
+            assert prior_arch == "CondDiT", \
+                "use_cond_dit=True but prior config has arch_name={}, expected CondDiT".format(prior_arch)
+
         return
 
     def _check_prior_env_config(self, prior_config):
@@ -132,6 +140,10 @@ class SMPAgent(ppo_agent.PPOAgent):
 
         disc_obs = next_info["disc_obs"]
         self._exp_buffer.record("disc_obs", disc_obs)
+
+        if self._use_cond_dit:
+            tar_speed = next_info["tar_speed"]
+            self._exp_buffer.record("tar_speed", tar_speed)
         return
 
     def _need_sds_normalizer_update(self):
@@ -193,11 +205,20 @@ class SMPAgent(ppo_agent.PPOAgent):
         smp_r_list = []
         mean_sds_loss_list = []
 
+        if self._use_cond_dit:
+            tar_speed = self._exp_buffer.get_data_flat("tar_speed")
+            class_labels = (tar_speed >= self._tar_speed_walk_threshold).long()
+
         with torch.no_grad():
             for i in range(0, n, self._smp_eval_batch_size):
+                kwargs = {}
+                if self._use_cond_dit:
+                    kwargs["class_labels"] = class_labels[i:i+self._smp_eval_batch_size]
+
                 sds_losses = self._prior_model.ESM_SDS_loss(
                     norm_x_obs=norm_disc_obs[i:i+self._smp_eval_batch_size],
                     t_lst=self._diffusion_steps,
+                    **kwargs,
                 )
                 if (not torch.isfinite(sds_losses).all()):
                     bad_rows = numeric_guard.nonfinite_row_indices(sds_losses)
@@ -267,20 +288,32 @@ class SMPAgent(ppo_agent.PPOAgent):
 
         gsi_samples = []
 
-        for j in range(0, num_motions, batch_size):
-            curr_batch_size = min(batch_size, num_motions - j)
-            norm_samples = gen_func(
-                shape=disc_obs_space.shape,
-                batch_size=curr_batch_size,
-                device=self._device,
-                sampler=self._gsi_sampler,
-                num_inference_steps=self._gsi_inference_steps,
-            )
-            norm_samples = norm_samples.reshape(curr_batch_size, num_steps, -1)
-            numeric_guard.assert_finite_tensor("gsi/norm_samples", norm_samples)
-            curr_samples = self._prior_model.unnormalize(norm_samples)
-            numeric_guard.assert_finite_tensor("gsi/samples", curr_samples)
-            gsi_samples.append(curr_samples)
+        if self._use_cond_dit:
+            # Generate equal mix of walk (class 0) and run (class 1) init states
+            class_splits = [(num_motions // 2, 0), (num_motions - num_motions // 2, 1)]
+        else:
+            class_splits = [(num_motions, None)]
+
+        for class_count, class_id in class_splits:
+            for j in range(0, class_count, batch_size):
+                curr_batch_size = min(batch_size, class_count - j)
+                kwargs = {}
+                if class_id is not None:
+                    kwargs["class_labels"] = torch.full(
+                        (curr_batch_size,), class_id, dtype=torch.long, device=self._device)
+                norm_samples = gen_func(
+                    shape=disc_obs_space.shape,
+                    batch_size=curr_batch_size,
+                    device=self._device,
+                    sampler=self._gsi_sampler,
+                    num_inference_steps=self._gsi_inference_steps,
+                    **kwargs,
+                )
+                norm_samples = norm_samples.reshape(curr_batch_size, num_steps, -1)
+                numeric_guard.assert_finite_tensor("gsi/norm_samples", norm_samples)
+                curr_samples = self._prior_model.unnormalize(norm_samples)
+                numeric_guard.assert_finite_tensor("gsi/samples", curr_samples)
+                gsi_samples.append(curr_samples)
 
         gsi_samples = torch.cat(gsi_samples, dim=0)
         numeric_guard.assert_finite_tensor("gsi/all_samples", gsi_samples)

@@ -30,6 +30,12 @@ class TaskVelocityEnv(smp_env.SMPEnv):
         self._prev_root_pos = torch.zeros([num_envs, 3], device=self._device, dtype=torch.float)
         return
 
+    def _build_data_buffers(self):
+        super()._build_data_buffers()
+        self._tar_speed_buf = torch.zeros(self.get_num_envs(), device=self._device, dtype=torch.float)
+        self._info["tar_speed"] = self._tar_speed_buf
+        return
+
     def _pre_physics_step(self, actions):
         super()._pre_physics_step(actions)
         self._record_char_root()
@@ -62,6 +68,8 @@ class TaskVelocityEnv(smp_env.SMPEnv):
         rand_dt = torch.rand(env_ids.shape[0], device=self._device, dtype=torch.float)
         rand_dt = (self._tar_change_time_max - self._tar_change_time_min) * rand_dt + self._tar_change_time_min
         self._tar_change_times[env_ids] = self._time_buf[env_ids] + rand_dt
+
+        self._tar_speed_buf[env_ids] = torch.linalg.norm(self._tar_vel[env_ids], dim=-1)
         return
 
     def _reset_tar_vel(self, env_ids):

@@ -57,9 +57,21 @@ class MotionPriorData:
         return
     
     def _load_motions(self, motion_file):
-        self._motion_lib = motion_lib.MotionLib(motion_file=motion_file, 
+        self._motion_lib = motion_lib.MotionLib(motion_file=motion_file,
                                                 kin_char_model=self._kin_char_model,
                                                 device=self._device)
+        self._motion_class_labels = None
+        ext = os.path.splitext(motion_file)[1]
+        if ext == ".yaml":
+            with open(motion_file, "r") as f:
+                motion_config = yaml.safe_load(f)
+            class_labels = []
+            for entry in motion_config["motions"]:
+                class_labels.append(entry.get("class_label", None))
+            has_labels = any(lbl is not None for lbl in class_labels)
+            if has_labels:
+                class_labels = [lbl if lbl is not None else -1 for lbl in class_labels]
+                self._motion_class_labels = torch.tensor(class_labels, dtype=torch.long, device=self._device)
         return
         
     
@@ -92,8 +104,12 @@ class MotionPriorData:
         return
     
     def fetch_obs_demo(self, num_samples, return_class=False):
-        obs = self.fetch_smp_obs_demo(num_samples, return_id=return_class)
-        return obs
+        if return_class and self._motion_class_labels is not None:
+            smp_obs, motion_ids = self.fetch_smp_obs_demo(num_samples, return_id=True)
+            class_labels = self._motion_class_labels[motion_ids]
+            return smp_obs, class_labels
+        else:
+            return self.fetch_smp_obs_demo(num_samples, return_id=False)
             
 
     @torch.no_grad()
@@ -101,6 +117,8 @@ class MotionPriorData:
         motion_ids = self._motion_lib.sample_motions(num_samples)
         motion_times0 = self._motion_lib.sample_time(motion_ids)
         smp_obs = self._compute_smp_obs_demo(motion_ids, motion_times0)
+        if return_id:
+            return smp_obs, motion_ids
         return smp_obs
     
     def _compute_smp_obs_demo(self, motion_ids, motion_times0):
