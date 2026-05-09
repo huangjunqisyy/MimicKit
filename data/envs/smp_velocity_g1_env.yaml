@@ -23,8 +23,8 @@ contact_bodies: ["left_knee_link", "left_ankle_pitch_link", "left_ankle_roll_lin
 
 motion_file: "data/datasets/dataset_g1_locomotion.yaml"
 
-tar_speed_min: -0.5
-tar_speed_max: 2.5
+tar_speed_min: -1.0
+tar_speed_max: 3.5
 tar_heading_range: 0.35
 tar_change_time_min: 4.0
 tar_change_time_max: 7.0
