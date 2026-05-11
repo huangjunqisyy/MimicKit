@@ -3,10 +3,15 @@ import numpy as np
 import torch
 import yaml
 
+import envs.base_env as base_env
+import learning.rl_util as rl_util
 import learning.smp_model as smp_model
 import learning.diff_normalizer as diff_normalizer
+import learning.normalizer as normalizer
 import learning.ppo_agent as ppo_agent
+import util.mp_util as mp_util
 import util.numeric_guard as numeric_guard
+import util.torch_util as torch_util
 
 from learning.tinymdm.tinymdm_model import TinyMDMModel
 
@@ -122,6 +127,15 @@ class SMPAgent(ppo_agent.PPOAgent):
     def _build_normalizers(self):
         super()._build_normalizers()
         self._sds_normalizer = diff_normalizer.DiffNormalizer([len(self._diffusion_steps)], device=self._device, dtype=torch.float32)
+
+        if hasattr(self._env, "get_privileged_obs_space"):
+            priv_space = self._env.get_privileged_obs_space()
+            priv_shape = list(priv_space.shape)
+            self._priv_obs_norm = normalizer.Normalizer(priv_shape, device=self._device,
+                                                        dtype=torch.float32)
+            self._has_privileged_obs = True
+        else:
+            self._has_privileged_obs = False
         return
 
     def _train_iter(self):
@@ -135,6 +149,16 @@ class SMPAgent(ppo_agent.PPOAgent):
         
         return info
     
+    def _record_data_pre_step(self, obs, info, action, action_info):
+        super()._record_data_pre_step(obs, info, action, action_info)
+
+        if self._has_privileged_obs and "privileged_obs" in info:
+            priv_obs = info["privileged_obs"]
+            self._exp_buffer.record("privileged_obs", priv_obs)
+            if self._need_normalizer_update():
+                self._priv_obs_norm.record(priv_obs)
+        return
+
     def _record_data_post_step(self, next_obs, r, done, next_info):
         super()._record_data_post_step(next_obs, r, done, next_info)
 
@@ -144,6 +168,10 @@ class SMPAgent(ppo_agent.PPOAgent):
         if self._use_cond_dit:
             tar_speed = next_info["tar_speed"]
             self._exp_buffer.record("tar_speed", tar_speed)
+
+        if self._has_privileged_obs and "privileged_obs" in next_info:
+            self._exp_buffer.record("next_privileged_obs",
+                                    next_info["privileged_obs"])
         return
 
     def _need_sds_normalizer_update(self):
@@ -167,9 +195,98 @@ class SMPAgent(ppo_agent.PPOAgent):
 
     def _build_train_data(self):
         reward_info = self._compute_rewards()
-        
-        info = super()._build_train_data()
+
+        self.eval()
+
+        obs = self._exp_buffer.get_data("obs")
+        next_obs = self._exp_buffer.get_data("next_obs")
+        r = self._exp_buffer.get_data("reward")
+        done = self._exp_buffer.get_data("done")
+        rand_action_mask = self._exp_buffer.get_data("rand_action_mask")
+        numeric_guard.assert_finite_tensor("train/reward", r)
+
+        norm_obs = self._obs_norm.normalize(obs)
+        norm_next_obs = self._obs_norm.normalize(next_obs)
+
+        if self._has_privileged_obs:
+            priv_obs = self._exp_buffer.get_data("privileged_obs")
+            next_priv_obs = self._exp_buffer.get_data("next_privileged_obs")
+            norm_priv_obs = self._priv_obs_norm.normalize(priv_obs)
+            norm_next_priv_obs = self._priv_obs_norm.normalize(next_priv_obs)
+            critic_obs = torch.cat([norm_obs, norm_priv_obs], dim=-1)
+            next_critic_obs = torch.cat([norm_next_obs, norm_next_priv_obs],
+                                        dim=-1)
+        else:
+            critic_obs = norm_obs
+            next_critic_obs = norm_next_obs
+
+        next_critic_inputs = {"obs": next_critic_obs}
+        next_vals = torch_util.eval_minibatch(
+            self._model.eval_critic, next_critic_inputs,
+            self._critic_eval_batch_size)
+        next_vals = next_vals.squeeze(-1).detach()
+        numeric_guard.assert_finite_tensor("train/next_vals", next_vals)
+
+        succ_val = self._compute_succ_val()
+        succ_mask = (done == base_env.DoneFlags.SUCC.value)
+        next_vals[succ_mask] = succ_val
+
+        fail_val = self._compute_fail_val()
+        fail_mask = (done == base_env.DoneFlags.FAIL.value)
+        next_vals[fail_mask] = fail_val
+
+        new_vals = rl_util.compute_td_lambda_return(
+            r, next_vals, done, self._discount, self._td_lambda)
+        numeric_guard.assert_finite_tensor("train/tar_val", new_vals)
+
+        critic_inputs = {"obs": critic_obs}
+        vals = torch_util.eval_minibatch(
+            self._model.eval_critic, critic_inputs,
+            self._critic_eval_batch_size)
+        vals = vals.squeeze(-1).detach()
+        numeric_guard.assert_finite_tensor("train/critic_vals", vals)
+        adv = new_vals - vals
+        numeric_guard.assert_finite_tensor("train/adv", adv)
+
+        rand_action_mask = (rand_action_mask == 1.0).flatten()
+        adv_flat = adv.flatten()
+        rand_action_adv = adv_flat[rand_action_mask]
+        adv_mean, adv_std = mp_util.calc_mean_std(rand_action_adv)
+        norm_adv = (adv - adv_mean) / torch.clamp_min(adv_std, 1e-5)
+        norm_adv = torch.clamp(norm_adv, -self._norm_adv_clip, self._norm_adv_clip)
+        numeric_guard.assert_finite_tensor("train/norm_adv", norm_adv)
+
+        self._exp_buffer.set_data("tar_val", new_vals)
+        self._exp_buffer.set_data("adv", norm_adv)
+
+        info = {
+            "adv_mean": adv_mean,
+            "adv_std": adv_std,
+        }
         info = {**info, **reward_info}
+        return info
+
+    def _compute_critic_loss(self, batch):
+        norm_obs = self._obs_norm.normalize(batch["obs"])
+        tar_val = batch["tar_val"]
+
+        if self._has_privileged_obs:
+            norm_priv = self._priv_obs_norm.normalize(batch["privileged_obs"])
+            critic_obs = torch.cat([norm_obs, norm_priv], dim=-1)
+        else:
+            critic_obs = norm_obs
+
+        pred = self._model.eval_critic(critic_obs)
+        pred = pred.squeeze(-1)
+        numeric_guard.assert_finite_tensor("critic/pred", pred)
+
+        diff = tar_val - pred
+        loss = torch.mean(torch.square(diff))
+        numeric_guard.assert_finite_tensor("critic/loss", loss.reshape(1))
+
+        info = {
+            "critic_loss": loss
+        }
         return info
 
     def _compute_rewards(self):

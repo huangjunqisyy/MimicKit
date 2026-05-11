@@ -102,7 +102,7 @@ def run(rank, num_procs, device, master_port, args):
     model_file = args.parse_string("model_file", "")
 
     out_dir = args.parse_string("out_dir", "output/")
-    save_int_models = args.parse_bool("save_int_models", False)
+    save_int_models = args.parse_bool("save_int_models", True)
     max_samples = args.parse_int("max_samples", np.iinfo(np.int64).max)
 
     mp_util.init(rank, num_procs, device, master_port)
