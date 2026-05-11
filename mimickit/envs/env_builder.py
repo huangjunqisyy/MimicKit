@@ -47,6 +47,9 @@ def build_env(env_file, engine_file, num_envs, device, visualize, record_video=F
     elif (env_name == "task_velocity"):
         import envs.task_velocity_env as task_velocity_env
         env = task_velocity_env.TaskVelocityEnv(env_config=env_config, engine_config=engine_config, num_envs=num_envs, device=device, visualize=visualize, record_video=record_video)
+    elif (env_name == "task_velocity_deployment"):
+        import envs.task_velocity_deployment_env as task_velocity_deployment_env
+        env = task_velocity_deployment_env.TaskVelocityDeploymentEnv(env_config=env_config, engine_config=engine_config, num_envs=num_envs, device=device, visualize=visualize, record_video=record_video)
     elif (env_name == "task_dodgeball"):
         import envs.task_dodgeball_env as task_dodgeball_env
         env = task_dodgeball_env.TaskDodgeballEnv(env_config=env_config, engine_config=engine_config, num_envs=num_envs, device=device, visualize=visualize, record_video=record_video)
